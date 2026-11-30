@@ -5,10 +5,10 @@
       "name": "cia402",
       "title": "Motor control (CiA 402)",
       "description": "Drives a CiA 402 motor controller over CANopen or EtherCAT: its state, mode and target, and what it is doing.",
-      "version": "2.3",
+      "version": "2.4",
       "api_version": 3,
-      "url": "https://github.com/davhodg/pycangui-cia402/releases/download/v2.3/cia402-2.3.zip",
-      "sha256": "8cb99f25124e4a352e51f7014cb1f130f6f93e6f32bd19945bd656d80522d81a",
+      "url": "https://github.com/davhodg/pycangui-cia402/releases/download/v2.4/cia402-2.4.zip",
+      "sha256": "ac43b7defc8eaff240db55dfbbe6d450c52d4ef1824d96874f4a6a521256f1c8",
       "page": "https://github.com/davhodg/pycangui-cia402"
     }
   ]
