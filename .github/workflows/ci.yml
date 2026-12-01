@@ -56,9 +56,38 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q -n auto
 
+  # The plugin is pure Python, so it should run wherever pycangui does. Macs
+  # are tried on a release tag, a pull request and a run by hand, as pycangui
+  # does: ordinary pushes do not wait for two Macs. Apple silicon, which is
+  # what macos-latest is, and Intel alongside it.
+  macos:
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+      || github.event_name == 'pull_request'
+    name: Test on ${{ matrix.os }}, Python 3.14
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q -n auto
+
   # A tag v<VERSION> makes a GitHub release with the zip pycangui installs.
   release:
-    needs: test
+    needs: [test, macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
