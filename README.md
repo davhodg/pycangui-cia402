@@ -1,5 +1,10 @@
 # pycangui-cia402
 
+[![CI](https://github.com/davhodg/pycangui-cia402/actions/workflows/ci.yml/badge.svg)](https://github.com/davhodg/pycangui-cia402/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/davhodg/pycangui-cia402)](https://github.com/davhodg/pycangui-cia402/releases)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)
+![license](https://img.shields.io/badge/license-Apache--2.0-green)
+
 Motor control (CiA 402) for [pycangui](https://github.com/davhodg/pycangui): a
 plugin that drives a motor controller -- its state, its mode, its target and what it is
 actually doing.
@@ -34,29 +39,9 @@ Install plugin...*.
 pycangui 0.6 and earlier ship an older version of this plugin, under *Plugins > Supplied
 with pycangui*.
 
-## Developing
+## Contributing
 
-The plugin is the `cia402` folder, as pycangui loads it; it imports nothing of pycangui's,
-only what the `app` it is handed offers. The tests run it inside a pycangui window, so
-pycangui is a test dependency.
-
-```
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements-dev.txt
-.venv/Scripts/python -m pytest -n auto
-```
-
-To try an edit in pycangui, copy or link the `cia402` folder into the workspace's plugins
-folder (*Plugins > Open plugins folder*) and use *Plugins > Reload plugins*.
-
-## Releasing
-
-1. Set `VERSION` in `cia402/plugin.py`.
-2. `python build/pack.py --list` writes `plugins.json` for the new zip: its version, URL
-   and sha256. The zip is the same byte for byte on any machine, so the sha256 is known
-   before the release exists. CI fails while `plugins.json` does not match.
-3. Commit both, and push a tag `v<VERSION>`. CI tests it and makes a GitHub release with
-   the zip, which is the file `plugins.json` points to.
+Setting up, the tests and making a release are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Safety notice
 
