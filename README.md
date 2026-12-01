@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/davhodg/pycangui-cia402/actions/workflows/ci.yml/badge.svg)](https://github.com/davhodg/pycangui-cia402/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/davhodg/pycangui-cia402)](https://github.com/davhodg/pycangui-cia402/releases)
-![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
 Motor control (CiA 402) for [pycangui](https://github.com/davhodg/pycangui): a
