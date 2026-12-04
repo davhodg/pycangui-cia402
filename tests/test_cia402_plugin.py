@@ -256,6 +256,19 @@ def view(window):
     return window.panes.view("cia402:main")
 
 
+@pytest.fixture(autouse=True)
+def popups(monkeypatch):
+    """The dialogs listing what failed, by title, rather than shown: each
+    entry is the list of failures it was given."""
+    from pycangui.ui import plugin_app
+
+    shown: list[str] = []
+    monkeypatch.setattr(
+        plugin_app.messages, "warning", lambda _parent, title, _text: shown.append(title)
+    )
+    return shown
+
+
 def test_it_installs_and_brings_a_pane(app, window, view):
     assert plugin.NAME in [r.label for r in window.plugins.working()]
     assert window.plugins.errors() == {}
@@ -350,11 +363,13 @@ def test_a_command_is_planned_from_the_drive_rather_than_from_the_last_poll(app,
     assert all(index == cia402.CONTROLWORD.index for index, _value in drive.written)
 
 
-def test_a_refused_command_says_why_instead_of_writing_anything(app, window, view, monkeypatch):
+def test_a_refused_command_says_why_instead_of_writing_anything(
+    app, window, view, monkeypatch, popups
+):
     drive = wired(view, monkeypatch, FAULT_REACTION)
     view._command(lambda: cia402.steps_to_enable(view.statusword))
 
-    assert "reacting to a fault" in window.log.toPlainText()
+    assert len(popups) == 1, "in a dialog, not only the Event Log"
     assert drive.written == []
 
 
@@ -743,23 +758,68 @@ def test_the_stop_is_reachable_whichever_tab_is_showing(app, view):
 
 
 def test_the_limits_are_settings_and_the_target_is_run(app, view):
-    run, settings = (view.tabs.widget(i) for i in range(2))
-    assert settings.isAncestorOf(view.limits[cia402.MAX_TORQUE.where])
-    assert settings.isAncestorOf(view.settings_tab.write_btn)
+    run, limits, homing = (view.tabs.widget(i) for i in range(3))
+    assert limits.isAncestorOf(view.limits[cia402.MAX_TORQUE.where])
+    assert homing.isAncestorOf(view.settings_tab.fields[cia402.HOMING_METHOD.where].widget)
     assert run.isAncestorOf(view.target) and run.isAncestorOf(view.poll)
+    assert view.tabs.count() == 3
 
 
-def settings_drive(view, monkeypatch, answers: dict, refuses=()):
-    """A drive answering ``answers`` by (index, sub), and refusing ``refuses``."""
+def test_one_bar_of_buttons_for_both_settings_tabs(app, view):
+    """Read all and Write changed are under the tabs, for the settings on
+    both, and only while a settings tab is shown."""
+    bar = view.settings_bar
+    assert bar.isAncestorOf(view.settings_tab.write_btn)
+    assert not any(view.tabs.widget(i).isAncestorOf(bar) for i in range(view.tabs.count()))
+    view.tabs.setCurrentIndex(0)
+    assert not bar.isVisibleTo(view)
+    for index in (1, 2):
+        view.tabs.setCurrentIndex(index)
+        assert bar.isVisibleTo(view)
+
+
+def test_the_tabs_take_the_height_of_the_pane(app, view):
+    layout = view.layout()
+    assert layout.stretch(layout.indexOf(view.tabs)) > 0
+    assert all(layout.itemAt(i).spacerItem() is None for i in range(layout.count()))
+
+
+def test_a_settings_tab_with_unwritten_changes_says_so(app, view, monkeypatch):
+    settings_drive(view, monkeypatch, {})
+    view.settings_tab.read_all()
+    titles = [view.tabs.tabText(i) for i in range(3)]
+    field(view, cia402.HOME_OFFSET).widget.setValue(-250)
+    assert view.tabs.tabText(2) != titles[2], "Homing and stopping"
+    assert view.tabs.tabText(1) == titles[1], "nothing changed on Limits and profile"
+    field(view, cia402.HOME_OFFSET).take(-250)  # as after writing it
+    view.settings_tab._show_buttons()
+    assert view.tabs.tabText(2) == titles[2]
+
+
+#: SDO aborts: the object is not there, and "cannot be transferred" -- there,
+#: but refused just now.
+ABSENT, REFUSED = 0x06020000, 0x08000020
+
+
+def settings_drive(view, monkeypatch, answers: dict, refuses=(), code=REFUSED, refuses_writes=()):
+    """A drive answering ``answers`` by (index, sub), and refusing ``refuses``
+    with the SDO abort ``code``; writes to ``refuses_writes`` too."""
     drive = wired(view, monkeypatch, ENABLED)
     read = drive.read
+    write = drive.write
 
     def answer(obj):
         if obj.where in refuses:
-            raise RuntimeError("SDO abort 0x06020000")
+            raise RuntimeError(f"SDO abort 0x{code:08X}")
         return answers[obj.where] if obj.where in answers else read(obj)
 
+    def written(obj, value):
+        if obj.where in refuses_writes:
+            raise RuntimeError(f"SDO abort 0x{code:08X}")
+        return write(obj, value)
+
     drive.read = answer
+    drive.write = written
 
     def background(job, done):
         """As the worker does: a failure handed to ``done``, not raised."""
@@ -823,6 +883,87 @@ def test_a_setting_the_drive_refuses_is_said_once_and_the_rest_are_read(
     view.settings_tab.read_all()
     assert field(view, cia402.QUICK_STOP_DECELERATION).value() == 9000
     assert len(warned) == 1
+
+
+def test_settings_read_by_hand_that_fail_are_listed_in_one_dialog(
+    app, window, view, monkeypatch, popups
+):
+    settings_drive(
+        view, monkeypatch, {}, refuses={cia402.HOME_OFFSET.where, cia402.POSITION_WINDOW.where}
+    )
+    view.settings_tab.read_all(quietly=False)
+    assert len(popups) == 1
+
+
+def test_settings_that_fail_to_write_are_listed_in_one_dialog_after_them_all(
+    app, window, view, monkeypatch, popups
+):
+    drive = settings_drive(
+        view,
+        monkeypatch,
+        {},
+        refuses_writes={cia402.HOME_OFFSET.where, cia402.QUICK_STOP_DECELERATION.where},
+    )
+    view.settings_tab.read_all()
+    for obj in (cia402.HOME_OFFSET, cia402.QUICK_STOP_DECELERATION, cia402.PROFILE_ACCELERATION):
+        field(view, obj).widget.setValue(field(view, obj).value() + 1)
+    monkeypatch.setattr(window.confirm, "ask", lambda *_a: True)
+    view.settings_tab.write_changed()
+    assert [index for index, _v in drive.written] == [cia402.PROFILE_ACCELERATION.index]
+    assert len(popups) == 1, "one dialog, after every write"
+
+
+def test_an_object_the_drive_says_it_has_not_got_is_greyed(app, window, view, monkeypatch):
+    """Without an EDS, what a drive has is what it says when asked: an abort
+    of "object does not exist" greys the setting, rather than failing."""
+    settings_drive(view, monkeypatch, {}, refuses={cia402.HOME_OFFSET.where}, code=ABSENT)
+    warned = []
+    monkeypatch.setattr(view.app, "warn", warned.append)
+    view.settings_tab.read_all(quietly=False)
+    assert not field(view, cia402.HOME_OFFSET).widget.isEnabled()
+    assert field(view, cia402.HOMING_METHOD).widget.isEnabled()
+    assert warned == [], "not a failure"
+
+    view._forget()  # another drive: asked afresh
+    assert field(view, cia402.HOME_OFFSET).widget.isEnabled()
+
+
+def test_a_value_the_drive_has_not_got_is_greyed_on_the_run_tab(app, view, monkeypatch):
+    drive = wired(view, monkeypatch, ENABLED)
+    read = drive.read
+
+    def answer(obj):
+        if obj.where == cia402.TORQUE_ACTUAL.where:
+            raise RuntimeError("SDO abort 0x06020000")
+        return read(obj)
+
+    drive.read = answer
+
+    def background(job, done):
+        try:
+            result = job()
+        except RuntimeError as exc:
+            done(None, exc)
+        else:
+            done(result, None)
+
+    monkeypatch.setattr(view, "_background", background)
+    view._probe()
+    assert not view._has(cia402.TORQUE_ACTUAL)
+    assert view._has(cia402.POSITION_ACTUAL)
+
+
+def test_the_abort_code_is_found_however_the_device_says_it(app):
+    class CanopenError(Exception):
+        code = 0x06020000
+
+    class EthercatError(Exception):
+        abort = 0x06090011
+
+    assert plugin.abort_code(CanopenError("aborted")) == 0x06020000
+    assert plugin.abort_code(EthercatError("aborted")) == 0x06090011
+    assert plugin.abort_code(RuntimeError("SDO abort 0x08000020")) == 0x08000020
+    assert plugin.abort_code(RuntimeError("timed out")) is None
 
 
 def test_a_code_not_in_the_standard_is_shown_as_the_drive_has_it(app, view, monkeypatch):
@@ -1368,12 +1509,15 @@ def test_a_velocity_target_goes_to_0x6042_and_turns_the_ramp_on(app, view, monke
     ]
 
 
-def test_a_velocity_target_too_big_for_sixteen_bits_is_refused(app, window, view, monkeypatch):
+def test_a_velocity_target_too_big_for_sixteen_bits_is_refused(
+    app, window, view, monkeypatch, popups
+):
     drive = wired(view, monkeypatch, ENABLED)
     view._took(cia402.MODE_DISPLAY, 2)
     view.target.setValue(40000)
     view._write_target()
     assert drive.written == []
+    assert len(popups) == 1
 
 
 def test_a_profile_velocity_target_takes_the_halt_off(app, view, monkeypatch):

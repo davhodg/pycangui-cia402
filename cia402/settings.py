@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 davhodg
-"""The Settings tab: what is set once for a machine rather than while it runs.
+"""The settings tabs: what is set once for a machine rather than while it runs.
 
 Limits, the profile's ramps, homing, the position windows and polarity, and
 what the drive does when it is stopped -- read when the tab is first shown
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import struct
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -86,6 +86,13 @@ SECTIONS = (
 
 #: Every object the tab reads and writes.
 OBJECTS = tuple(obj for _title, objects in SECTIONS for obj in objects)
+
+#: The settings' tabs, each about the size of the Run tab: its title, the
+#: sections on it, and whether the scaling the units come from is shown there.
+PAGES = (
+    ("Limits and profile", ("Limits", "Profile", "Position"), True),
+    ("Homing and stopping", ("Homing", "Stopping"), False),
+)
 
 READ_ALL_TIP = "Read every setting from the drive. Anything typed and not written is put back."
 WRITE_TIP = (
@@ -247,24 +254,32 @@ def make_field(obj: Object, on_change) -> Field:
     return NumberField(obj, on_change)
 
 
-class SettingsTab(QWidget):
-    """The tab, over the pane it sits in: the pane knows the drive, whether
-    it has an object, its units, and the worker its reads go through."""
+class SettingsTab(QObject):
+    """The settings, over the pane they sit in: the pane knows the drive,
+    whether it has an object, its units, and the worker its reads go through.
+
+    Not a widget of its own: ``pages`` are the tabs' contents, as (title,
+    widget), and ``bar`` the Read all and Write changed buttons, which the
+    pane puts under the tabs so that one write takes the changes from both.
+    """
 
     def __init__(self, view, about) -> None:
-        super().__init__()
+        super().__init__(view)
         self.view = view
         self.fields: dict[tuple[int, int], Field] = {}
         #: Each speed limit in the other's unit: see the pane's _show_speed_limits.
         self.in_other: dict[tuple[int, int], QLabel] = {}
         #: Whether this drive's settings have been read since it was chosen.
         self.read_once = False
+        #: Which page each setting is on, by where its object is.
+        self._page_of: dict[tuple[int, int], int] = {}
 
-        layout = QVBoxLayout(self)
+        boxes: dict[str, QGroupBox] = {}
         names: list[QLabel] = []
         grids: list[QGridLayout] = []
         for title, objects in SECTIONS:
             box = QGroupBox(title)
+            boxes[title] = box
             grid = QGridLayout(box)
             for row, obj in enumerate(objects):
                 field = make_field(obj, self._show_buttons)
@@ -298,7 +313,6 @@ class SettingsTab(QWidget):
                 note.setWordWrap(True)
                 note.setEnabled(False)
                 grid.addWidget(note, len(objects), 0, 1, 5)
-            layout.addWidget(box)
             grids.append(grid)
         # One width for the names in every section, so the values line up
         # down the tab rather than section by section.
@@ -306,10 +320,10 @@ class SettingsTab(QWidget):
         for grid in grids:
             grid.setColumnMinimumWidth(0, widest)
         # And one width for the number boxes, so their units line up too.
-        boxes = [f.widget for f in self.fields.values() if isinstance(f, NumberField)]
-        widest_box = max(box.sizeHint().width() for box in boxes)
-        for box in boxes:
-            box.setMinimumWidth(widest_box)
+        spins = [f.widget for f in self.fields.values() if isinstance(f, NumberField)]
+        widest_box = max(spin.sizeHint().width() for spin in spins)
+        for spin in spins:
+            spin.setMinimumWidth(widest_box)
 
         scaling = QGroupBox("Scaling")
         scaling_inside = QVBoxLayout(scaling)
@@ -320,7 +334,19 @@ class SettingsTab(QWidget):
         self.units_note.setWordWrap(True)
         self.units_note.setEnabled(False)
         scaling_inside.addWidget(self.units_note)
-        layout.addWidget(scaling)
+
+        self.pages: list[tuple[str, QWidget]] = []
+        for number, (title, sections, with_scaling) in enumerate(PAGES):
+            page = QWidget()
+            layout = QVBoxLayout(page)
+            for section in sections:
+                layout.addWidget(boxes[section])
+                for obj in dict(SECTIONS)[section]:
+                    self._page_of[obj.where] = number
+            if with_scaling:
+                layout.addWidget(scaling)
+            layout.addStretch()
+            self.pages.append((title, page))
 
         self.read_btn = view.app.with_icon(QPushButton("Read all"), "read")
         self.read_btn.setToolTip(READ_ALL_TIP)
@@ -328,17 +354,21 @@ class SettingsTab(QWidget):
         self.write_btn = view.app.with_icon(QPushButton("Write changed"), "write")
         self.write_btn.setToolTip(WRITE_TIP)
         self.write_btn.clicked.connect(self.write_changed)
-        buttons = QHBoxLayout()
+        self.bar = QWidget()
+        buttons = QHBoxLayout(self.bar)
+        buttons.setContentsMargins(0, 0, 0, 0)
         buttons.addStretch()
         buttons.addWidget(self.read_btn)
         buttons.addWidget(self.write_btn)
-        layout.addLayout(buttons)
-        layout.addStretch()
         self._show_buttons()
 
     # --- what is on screen ---------------------------------------------------------------
     def changed(self) -> list[Field]:
         return [field for field in self.fields.values() if field.changed]
+
+    def changed_on(self, page: int) -> bool:
+        """Whether a setting on this page has been changed and not written."""
+        return any(self._page_of.get(f.obj.where) == page for f in self.changed())
 
     def _show_buttons(self) -> None:
         if hasattr(self, "write_btn"):
@@ -347,6 +377,8 @@ class SettingsTab(QWidget):
             self.write_btn.setEnabled(bool(count))
         if hasattr(self, "view") and hasattr(self.view, "_show_speed_limits"):
             self.view._show_speed_limits()
+        if hasattr(self, "view") and hasattr(self.view, "show_settings_changes"):
+            self.view.show_settings_changes()
 
     def forget(self) -> None:
         """Another drive: what was read from the last one is not this one's."""
@@ -354,13 +386,14 @@ class SettingsTab(QWidget):
         for field in self.fields.values():
             field.forget()
 
-    def fit(self, has, missing_tip: str, about) -> None:
-        """Offer what this drive has: an object its EDS does not list is greyed."""
+    def fit(self, has, missing_tip, about) -> None:
+        """Offer what this drive has: an object its EDS does not list, or the
+        drive said it has not got, is greyed. ``missing_tip(obj)`` says which."""
         for field in self.fields.values():
             on = has(field.obj)
             field.widget.setEnabled(on)
             said = about(field.obj)
-            field.widget.setToolTip(said if on else f"{said}\n{missing_tip}")
+            field.widget.setToolTip(said if on else f"{said}\n{missing_tip(field.obj)}")
             field.refresh()
 
     def show_scaling(self, units: dict[str, str], si_velocity, scaling: dict) -> None:
@@ -395,19 +428,26 @@ class SettingsTab(QWidget):
             return
         self.read_once = True
         wanted = [field for field in self.fields.values() if view._has(field.obj)]
-        failed: list[str] = []
+        failed: list[tuple[str, object]] = []
         left = [len(wanted)]
 
         def finished() -> None:
             left[0] -= 1
-            if left[0] == 0 and failed:
-                view.app.warn(f"Not read from the drive: {', '.join(failed)}.")
+            if left[0] or not failed:
+                return
+            if quietly:  # the tab opened: a line in the log, not a dialog in the way
+                names = ", ".join(what for what, _why in failed)
+                view.app.warn(f"Not read from the drive: {names}.")
+            else:
+                view._report("Read all", failed, len(wanted))
 
         for field in wanted:
 
             def done(value, error, field=field) -> None:
                 if error:
-                    failed.append(f"{field.obj.name} (0x{field.obj.index:04X})")
+                    # One the drive has not got is greyed rather than failed.
+                    if not view._note_absent(field.obj, error):
+                        failed.append((f"{field.obj.name} (0x{field.obj.index:04X})", error))
                 else:
                     field.take(int(value))
                 finished()
@@ -426,14 +466,20 @@ class SettingsTab(QWidget):
         warning = WRITE_WARNING.format(count=count)
         if not view.app.confirm.ask(view, f"cia402.settings.{key}", WRITE_TITLE, warning):
             return
+        failed: list[tuple[str, object]] = []
+        left = [len(fields)]
         for field in fields:
             value = field.value()
 
             def done(_result, error, field=field, value=value) -> None:
                 if error:
-                    view.app.warn(f"{field.obj.name}: {error}")
+                    view._note_absent(field.obj, error)
+                    failed.append((f"{field.obj.name} (0x{field.obj.index:04X})", error))
                 else:
                     view.app.log(f"{field.obj.name} <- {value:,}")
                     field.take(value)
+                left[0] -= 1
+                if not left[0]:  # every write answered: the failures together
+                    view._report("Write changed", failed, len(fields))
 
             view._background(lambda o=field.obj, v=value: drive.write(o, v), done)

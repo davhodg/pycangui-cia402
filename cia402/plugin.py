@@ -23,6 +23,7 @@ would be dismissed unread, and one that never appeared would be worse.
 
 from __future__ import annotations
 
+import re
 import threading
 
 from PySide6.QtCore import Qt
@@ -169,6 +170,30 @@ def error_text(code: int, meaning: str) -> str:
 
 
 MISSING_TIP = "This drive's EDS does not have this object, so there is nothing to write to."
+ABSENT_TIP = (
+    "The drive said it has no such object when it was asked, so there is nothing to\n"
+    "read or write. Choose the drive again to ask afresh."
+)
+#: What a value's row says when there is no object to read it from.
+NOT_IN_EDS = "not in the EDS"
+NOT_ON_DRIVE = "not on this drive"
+
+#: SDO abort codes (CiA 301) that say the object is not there at all, rather
+#: than that it could not be read or written just now.
+ABSENT_CODES = (0x06020000, 0x06090011)
+
+
+def abort_code(error) -> int | None:
+    """The SDO abort code in an error, however the device reports it:
+    ``code`` from CANopen, ``abort`` from EtherCAT's helper, or in its text."""
+    for attribute in ("code", "abort"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    found = re.search(r"0x([0-9A-Fa-f]{8})", str(error))
+    return int(found.group(1), 16) if found else None
+
+
 MODE_TIP = "Written to 0x6060. What the drive is actually in is beside it."
 MODE_SUPPORTED_TIP = (
     "Written to 0x6060. Only the modes 0x6502 says this drive has are\n"
@@ -208,9 +233,9 @@ GO_TIP = (
 )
 HOME_TIP = (
     "Homing: starts on the rising edge of bit 4, by the method and speeds\n"
-    "on the Settings tab. Quick stop, Disable, or this pane going, stop it."
+    "on the Homing and stopping tab. Quick stop, Disable, or this pane going, stop it."
 )
-HOMING_NOTE = "Set up on the Settings tab: method, speeds, acceleration and offset."
+HOMING_NOTE = "Set up on the Homing and stopping tab: method, speeds, acceleration and offset."
 RELATIVE_TIP = "Bit 6, sent with Go: the target is a distance from where the drive is, not a place."
 IMMEDIATELY_TIP = (
     "Bit 5, sent with Go: the drive takes the new target at once, rather\n"
@@ -297,6 +322,9 @@ class MotorView(QWidget):
         #: poll asks ten times a second, so an abort said every time would
         #: fill the Event Log with one fact. See _went_wrong.
         self._complained: set[tuple[int, int]] = set()
+        #: Objects this drive said it does not have, when asked: greyed, and
+        #: not asked again until another drive is chosen. See _note_absent.
+        self._absent: set[tuple[int, int]] = set()
         #: The drive's own units, "position" and "velocity", from 0x60A8 and
         #: 0x60A9: empty until read, or when it has neither.
         self._units: dict[str, str] = {}
@@ -592,24 +620,35 @@ class MotorView(QWidget):
         run_layout.addWidget(watch_box)
         run_layout.addStretch()
 
-        settings_scroll = QScrollArea()
-        settings_scroll.setWidget(self.settings_tab)
-        settings_scroll.setWidgetResizable(True)
-        settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
-
         self.tabs = QTabWidget()
         self.tabs.addTab(run_tab, "Run")
-        self.tabs.addTab(settings_scroll, "Settings")
         self.tabs.setTabToolTip(0, "Mode, target and what the drive is doing.")
-        self.tabs.setTabToolTip(1, "What is set once for a machine: read and written when asked.")
+        # The settings on tabs of about the Run tab's size: each a scroll area,
+        # for a pane docked small.
+        for title, page in self.settings_tab.pages:
+            scroll = QScrollArea()
+            scroll.setWidget(page)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            at = self.tabs.addTab(scroll, title)
+            self.tabs.setTabToolTip(
+                at, "What is set once for a machine: read and written when asked."
+            )
+        self._tab_titles = [self.tabs.tabText(i) for i in range(self.tabs.count())]
         self.tabs.currentChanged.connect(self._on_tab)
+        # Read all and Write changed, for every settings tab at once: a change
+        # made on one is written with those made on the other.
+        self.settings_bar = self.settings_tab.bar
+        self.settings_bar.hide()
 
         layout = QVBoxLayout(self)
         layout.addLayout(where)
         layout.addWidget(self.rpdo_warning)
         layout.addWidget(status_box)
-        layout.addWidget(self.tabs)
-        layout.addStretch()
+        # The tabs take whatever height the pane has: they were left their own
+        # size, with the rest of the pane empty below them.
+        layout.addWidget(self.tabs, 1)
+        layout.addWidget(self.settings_bar)
 
         self.poller = self.app.poller(self)
         self.hz.setRange(self.poller.MIN_HZ, self.poller.MAX_HZ)
@@ -628,7 +667,10 @@ class MotorView(QWidget):
         # was still being called after the pane closed, reaching for a combo
         # box whose C++ half had already gone.
         app.on_devices_changed(self._fill_nodes)
-        app.bus.disconnected.connect(self._on_bus_lost)
+        if hasattr(app, "on_bus_lost"):  # plugin API 4: let go of when the plugin is
+            app.on_bus_lost(self._on_bus_lost)
+        else:
+            app.bus.disconnected.connect(self._on_bus_lost)
         self._show_state()
         self._show_target()
 
@@ -786,6 +828,7 @@ class MotorView(QWidget):
         self.mode = 0
         self._asked_why = False
         self._complained.clear()  # another drive's refusals are not this one's
+        self._absent.clear()  # nor what it lacked
         self._units.clear()  # nor its units
         self._si_velocity = None
         self._scaling.clear()
@@ -804,6 +847,7 @@ class MotorView(QWidget):
         # What this drive has is this drive's business: its EDS says which
         # objects exist, and 0x6502 which modes it implements.
         self._fit_to_drive()
+        self._probe()
 
     # --- what this drive actually has ---------------------------------------------------
     def _has(self, obj: Object) -> bool:
@@ -815,9 +859,66 @@ class MotorView(QWidget):
         With an EDS, the file is believed -- that is what it is for. Loaded
         after the pane was opened, it decides then: see _on_device_changed.
         """
+        if obj.where in self._absent:
+            return False  # the drive said so itself
         device = self._device()
         has = None if device is None else device.has(obj.index, obj.sub)
         return True if has is None else has
+
+    def _missing_text(self, obj: Object) -> str:
+        """What a row says for an object this drive has not got, and how that is known."""
+        return NOT_ON_DRIVE if obj.where in self._absent else NOT_IN_EDS
+
+    def _missing_tip(self, obj: Object) -> str:
+        return ABSENT_TIP if obj.where in self._absent else MISSING_TIP
+
+    def _note_absent(self, obj: Object, error) -> bool:
+        """Whether an error says the drive has no such object -- an SDO abort
+        of 0x06020000 or 0x06090011 -- and if so, grey it from now on.
+
+        Without an EDS every object is offered, and one the drive lacks used
+        to answer each read with a warning and each write with a failure.
+        Asked once, its answer is the drive's own word on what it has.
+        """
+        if error is None or abort_code(error) not in ABSENT_CODES:
+            return False
+        if obj.where not in self._absent:
+            self._absent.add(obj.where)
+            self.app.log(f"{obj.name} (0x{obj.index:04X} sub {obj.sub}): not on this drive")
+            self._show_presence()
+        return True
+
+    def _probe(self) -> None:
+        """Ask the drive once for each value the Run tab shows, in every mode,
+        so what it lacks is greyed before anybody polls it. What it answers
+        is left to polling to show, as before."""
+        drive = self._quietly()
+        if drive is None:
+            return
+        wanted = {o.where: o for mode in cia402.MODES for o in cia402.watched(mode)}
+        wanted[cia402.DIGITAL_INPUTS.where] = cia402.DIGITAL_INPUTS
+        for obj in wanted.values():
+            if not self._has(obj):
+                continue
+
+            def done(_value, error, obj=obj) -> None:
+                if self._quietly() is not None:  # not gone since it was asked
+                    self._note_absent(obj, error)  # anything else, polling will say
+
+            self._background(lambda o=obj: drive.read(o), done)
+
+    def _report(self, title: str, failures, tried: int | None = None) -> None:
+        """Failures at the end of a button's writes: in one dialog listing them
+        all, where pycangui offers one, and in the Event Log either way."""
+        failures = list(failures)
+        if not failures:
+            return
+        report = getattr(self.app, "report_failures", None)  # pycangui's plugin API 4
+        if report is not None:
+            report(title, failures, tried, self)
+            return
+        for what, why in failures:
+            self.app.warn(f"{title}: {what}: {why}")
 
     def _fit_to_drive(self) -> None:
         """Offer what this drive has, and no more.
@@ -832,19 +933,28 @@ class MotorView(QWidget):
         # Which object it is stays in a setting's tooltip either way. It used
         # to be replaced by the note, so looking at a drive with an EDS was
         # the one time the pane stopped saying what it was writing to.
-        self.settings_tab.fit(self._has, MISSING_TIP, lambda obj: about(obj, self._unit(obj)))
-        for where, label in self.actuals.items():
-            if not self._has(self._shown_in(where)):
-                label.setText("not in the EDS")
-            elif label.text() == "not in the EDS":
-                label.setText("--")  # a different drive, or an EDS since loaded
-        if not self._has(cia402.DIGITAL_INPUTS):
-            self.inputs.setText("not in the EDS")
-        elif self.inputs.text() == "not in the EDS":
-            self.inputs.setText("--")
+        self._show_presence()
         self._show_units()
         self._read_supported_modes()
         self._read_units()
+
+    def _show_presence(self) -> None:
+        """Grey what this drive has not got, from its EDS or its own answers."""
+        self.settings_tab.fit(self._has, self._missing_tip, lambda obj: about(obj, self._unit(obj)))
+        missing = (NOT_IN_EDS, NOT_ON_DRIVE)
+        for where, label in self.actuals.items():
+            obj = self._shown_in(where)
+            if not self._has(obj):
+                label.setText(self._missing_text(obj))
+            elif label.text() in missing:
+                label.setText("--")  # a different drive, or an EDS since loaded
+        if not self._has(cia402.DIGITAL_INPUTS):
+            self.inputs.setText(self._missing_text(cia402.DIGITAL_INPUTS))
+        elif self.inputs.text() in missing:
+            self.inputs.setText("--")
+        demand = cia402.DEMAND_FOR.get(self.mode)
+        if demand is not None and not self._has(demand):
+            self._demand_row[1].setText(self._missing_text(demand))
 
     # --- the drive's own units ---------------------------------------------------------
     def _unit(self, obj: Object) -> str:
@@ -955,8 +1065,19 @@ class MotorView(QWidget):
     # --- settings ------------------------------------------------------------------------
     def _on_tab(self, index: int) -> None:
         """The Settings tab shown: this drive's settings read, the first time."""
+        self.settings_bar.setVisible(index != 0)
         if index != 0 and not self.settings_tab.read_once:
             self.settings_tab.read_all(quietly=True)
+
+    def show_settings_changes(self) -> None:
+        """A settings tab with changes not yet written says so in its title."""
+        titles = getattr(self, "_tab_titles", None)
+        if titles is None:
+            return  # still being built
+        for page in range(len(self.settings_tab.pages)):
+            at = page + 1
+            changed = self.settings_tab.changed_on(page)
+            self.tabs.setTabText(at, f"{titles[at]} \u2022" if changed else titles[at])
 
     # --- the bits the profile leaves to the maker ----------------------------------------
     def _maker_bits(self) -> int:
@@ -1028,6 +1149,8 @@ class MotorView(QWidget):
         if error is None:
             self._complained.discard(obj.where)
             return False
+        if self._note_absent(obj, error):
+            return True  # greyed, and said once in the log: not a fault to warn of
         if obj.where not in self._complained:
             self._complained.add(obj.where)
             self.app.warn(f"{obj.name} (0x{obj.index:04X} sub {obj.sub}): {error}")
@@ -1122,7 +1245,7 @@ class MotorView(QWidget):
         unit.setText(self._unit(obj))
         for widget in (name, value, unit):
             widget.setToolTip(about(obj, self._unit(obj)))
-        value.setText("--" if self._has(obj) else "not in the EDS")
+        value.setText("--" if self._has(obj) else self._missing_text(obj))
         poller = getattr(self, "poller", None)  # not yet, while the pane is being built
         if poller is not None and poller.running:
             poller.set_objects(o.where for o in cia402.watched(self.mode))
@@ -1138,7 +1261,7 @@ class MotorView(QWidget):
             tip = NO_DEMAND_TIP.format(mode=cia402.mode_name(self.mode))
         else:
             name.setText(f"{obj.name}:")
-            value.setText("--" if self._has(obj) else "not in the EDS")
+            value.setText("--" if self._has(obj) else self._missing_text(obj))
             unit.setText(self._unit(obj))
             tip = f"{about(obj, self._unit(obj))}\n{DEMAND_TIP}"
         for widget in (name, value, unit):
@@ -1296,13 +1419,13 @@ class MotorView(QWidget):
             if not self._still(stops):
                 return
             if error:
-                self.app.warn(f"Reading the statusword failed: {error}")
+                self._report("Command", [("Reading the statusword", error)])
                 return
             self._took(cia402.STATUSWORD, value)
             try:
                 steps = plan()
             except ValueError as exc:
-                self.app.warn(str(exc))
+                self._report("Command", [("Not sent", exc)])
                 return
             if not steps:
                 self.app.log(f"{cia402.state_of(self.statusword)} already; nothing to write.")
@@ -1339,7 +1462,7 @@ class MotorView(QWidget):
             if not self._still(stops):
                 return
             if error:
-                self.app.warn(f"{steps[0].what} failed: {error}")
+                self._report("Command", [(steps[0].what, error)])
                 return
             self.app.log(", ".join(step.what for step in steps))
             self._read_statusword()
@@ -1370,7 +1493,7 @@ class MotorView(QWidget):
         obj = cia402.TARGET_FOR.get(self.mode)
         allowed, why = cia402.can_set_target(self.mode, self._cycled())
         if obj is None or not allowed:
-            self.app.warn(why)
+            self._report("Target", [("Not written", why)])
             return
         word = cia402.word_after_target(self.mode, self.statusword)
         if word is None:
@@ -1396,7 +1519,7 @@ class MotorView(QWidget):
         try:
             cia402.encode(obj, value)  # refused here rather than wrapped by the drive
         except ValueError as exc:
-            self.app.warn(str(exc))
+            self._report(f"Writing {obj.name}", [(obj.name, exc)])
             return
 
         stops = self._stops
@@ -1409,7 +1532,8 @@ class MotorView(QWidget):
             if not self._still(stops):
                 return
             if error:
-                self.app.warn(f"Writing {obj.name} failed: {error}")
+                self._note_absent(obj, error)
+                self._report(f"Writing {obj.name}", [(obj.name, error)])
                 return
             self.app.log(f"{obj.name} = {value}")
             if then is not None:
@@ -1578,23 +1702,29 @@ def register(app) -> None:
         shutdown=lambda view: view.stop_demand(background=False),
     )
 
-    def shown(pane: str, on: bool) -> None:
-        if (view := app.panes.view(pane)) is not None:
+    def the_pane():
+        """The pane, if it is open: by plugin API 4 where pycangui has it."""
+        if hasattr(app, "pane"):
+            return app.pane("main")
+        return app.panes.view(f"{app.plugin}:main")
+
+    def shown(_pane: str, on: bool) -> None:
+        if (view := the_pane()) is not None:
             view.set_visible_to_user(on)
 
     def closing() -> None:
-        if (view := app.panes.view(f"{app.plugin}:main")) is not None:
+        if (view := the_pane()) is not None:
             view.stop_demand(background=False)
 
     app.on_pane_shown(shown)
     app.on_closing(closing)
 
     def paused(on: bool) -> None:
-        if (view := app.panes.view(f"{app.plugin}:main")) is not None:
+        if (view := the_pane()) is not None:
             view.set_paused(on)
 
     def stop_all() -> None:
-        if (view := app.panes.view(f"{app.plugin}:main")) is not None:
+        if (view := the_pane()) is not None:
             view.stop_all()
 
     app.on_pause(paused)
