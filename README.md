@@ -26,15 +26,10 @@ when enabled is the drive's and its setup's. Try it on a bench first.
 
 ## Installing
 
-It needs pycangui with plugin API 3, which is in the release after 0.6.2; until then,
-pycangui from master.
-
-In pycangui, *Plugins > Manage plugins...*, *Check for plugins*, then choose it and
-*Install*. pycangui finds it through this repository's [plugins.json](plugins.json),
-which its own plugin list includes.
-
-Or download `cia402-<version>.zip` from [Releases](../../releases) and use *Plugins >
-Install plugin...*.
+In pycangui's *Plugins* menu, from the plugin lists -- pycangui's own includes this
+repository's [plugins.json](plugins.json) -- or install the zip from [Releases](../../releases).
+It needs pycangui 0.7.0 or later, and runs wherever pycangui does: see its [supported
+systems](https://github.com/davhodg/pycangui#supported-systems).
 
 pycangui 0.6 and earlier ship an older version of this plugin, under *Plugins > Supplied
 with pycangui*.
