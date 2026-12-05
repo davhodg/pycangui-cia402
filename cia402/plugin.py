@@ -58,7 +58,7 @@ API_VERSION = 3
 NAME = "Motor control (CiA 402)"
 #: The pane's title: a CANopen node or a drive another plugin provides.
 TITLE = "Motor control"
-VERSION = "2.4"
+VERSION = "2.5"
 DESCRIPTION = (
     "Drives a CiA 402 motor controller over CANopen or EtherCAT: its state, mode and target, "
     "and what it is doing."
