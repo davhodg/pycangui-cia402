@@ -383,7 +383,7 @@ class MotorView(QWidget):
         #: Whether 0x603F has been asked for this fault, so a poll does not ask
         #: again every round while it lasts.
         self._asked_why = False
-        self.raw.setToolTip("The statusword itself, for when the state is not the whole story.")
+        self.raw.setToolTip("The statusword read from the drive (0x6041).")
 
         # --- the bits the profile leaves to the maker -----------------------------------
         # Inside State rather than in a box of their own: this is the rest of
@@ -1455,6 +1455,10 @@ class MotorView(QWidget):
             for step in steps:
                 if not self._send(stops, drive, cia402.CONTROLWORD, step.controlword | held):
                     return None
+                # The next step is valid only from where this one leads.
+                status = lambda: drive.read(cia402.STATUSWORD)  # noqa: E731
+                if not cia402.wait_for(status, step, lambda: self._still(stops)):
+                    return None
             return steps[-1].what
 
         def done(_last, error) -> None:
@@ -1462,7 +1466,8 @@ class MotorView(QWidget):
             if not self._still(stops):
                 return
             if error:
-                self._report("Command", [(steps[0].what, error)])
+                failed = getattr(error, "step", steps[0])  # the step the drive did not follow
+                self._report("Command", [(failed.what, error)])
                 return
             self.app.log(", ".join(step.what for step in steps))
             self._read_statusword()

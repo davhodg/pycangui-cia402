@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import math
 import struct
+import time
 from dataclasses import dataclass
 
 # --- the objects, and what they are -----------------------------------------------------
@@ -636,6 +637,56 @@ class Step:
 
     what: str
     controlword: int
+    #: The state the drive is in once it has acted on this, waited for before
+    #: the next step; "" for a step that is there only to make an edge.
+    reaches: str = ""
+
+
+#: How long a drive is given to reach the state a step asks for. Switching on
+#: can wait for the DC link to charge, which takes some drives a second.
+STEP_TIMEOUT_S = 3.0
+STEP_POLL_S = 0.01
+
+
+class StepError(ValueError):
+    """The drive did not get where a step leads; ``step`` is which."""
+
+    def __init__(self, step: Step, message: str) -> None:
+        super().__init__(message)
+        self.step = step
+
+
+def wait_for(read, step: Step, still=lambda: True, timeout: float | None = None) -> bool:
+    """Read the statusword until the drive is in the state the step leads to.
+
+    Each step of a walk is valid only from the state the one before leads to.
+    Written one straight after another, the next one reaches a drive that has
+    not moved yet, which ignores it; and the last is then the controlword it
+    keeps -- on EtherCAT, sent every cycle -- so it never moves at all.
+
+    False if ``still`` says to give up; StepError naming where the drive
+    stayed if it does not get there in time, or goes to Fault on the way. A
+    fault reset starts in Fault, so there it is only a drive yet to answer.
+    """
+    if not step.reaches:
+        return True
+    from_fault = step.controlword == FAULT_RESET
+    end = time.monotonic() + (STEP_TIMEOUT_S if timeout is None else timeout)
+    while True:
+        if not still():
+            return False
+        statusword = read()
+        state = state_of(statusword)
+        if state == step.reaches:
+            return True
+        if state in ("Fault", "Fault reaction active") and not from_fault:
+            raise StepError(step, f"The drive went to {state} (statusword 0x{statusword:04X}).")
+        if time.monotonic() > end:
+            raise StepError(
+                step,
+                f"The drive stayed in {state} (statusword 0x{statusword:04X}), not {step.reaches}.",
+            )
+        time.sleep(STEP_POLL_S)
 
 
 #: States a drive leaves by itself, and which therefore cannot be commanded out
@@ -681,16 +732,16 @@ def steps_to_enable(statusword: int) -> list[Step]:
         steps += clear_fault()
         state = "Switch on disabled"  # where a reset leaves it
     if state == "Quick stop active":
-        steps.append(Step("Releasing the quick stop", DISABLE_VOLTAGE))
+        steps.append(Step("Releasing the quick stop", DISABLE_VOLTAGE, "Switch on disabled"))
         state = "Switch on disabled"
     if state in ("Switch on disabled", "Ready to switch on", "Switched on"):
         if state == "Switch on disabled":
-            steps.append(Step("Shutdown", SHUTDOWN))
+            steps.append(Step("Shutdown", SHUTDOWN, "Ready to switch on"))
             state = "Ready to switch on"
         if state == "Ready to switch on":
-            steps.append(Step("Switching on", SWITCH_ON))
+            steps.append(Step("Switching on", SWITCH_ON, "Switched on"))
             state = "Switched on"
-        steps.append(Step("Enabling operation", ENABLE_OPERATION))
+        steps.append(Step("Enabling operation", ENABLE_OPERATION, "Operation enabled"))
     return steps
 
 
@@ -703,7 +754,7 @@ def clear_fault() -> list[Step]:
     """
     return [
         Step("Clearing bit 7 to make an edge", DISABLE_VOLTAGE),
-        Step("Resetting the fault", FAULT_RESET),
+        Step("Resetting the fault", FAULT_RESET, "Switch on disabled"),
     ]
 
 

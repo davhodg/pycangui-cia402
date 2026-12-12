@@ -344,9 +344,52 @@ class FakeDrive:
         self.written.append((obj.index, value))
 
 
-def wired(view, monkeypatch, statusword):
+class MovingDrive(FakeDrive):
+    """One that acts on each controlword as CiA 402's state machine says, a
+    given number of statusword reads later: a real drive takes time to move,
+    and over EtherCAT the next write comes within a cycle or two."""
+
+    def __init__(self, statusword, lag: int = 0):
+        super().__init__(statusword)
+        self.lag = lag
+        self._next: int | None = None
+        self._reads = 0
+        self._last = 0
+
+    def read(self, obj):
+        if obj.where == cia402.STATUSWORD.where and self._next is not None:
+            self._reads += 1
+            if self._reads > self.lag:
+                self.statusword, self._next = self._next, None
+        return super().read(obj)
+
+    def write(self, obj, value):
+        super().write(obj, value)
+        if obj.where == cia402.CONTROLWORD.where:
+            moved = self._moved(cia402.state_of(self.statusword), value)
+            self._last = value
+            if moved is not None:
+                self._next, self._reads = moved, 0
+
+    def _moved(self, state, value):
+        if state == "Fault":
+            edge = value & 0x80 and not self._last & 0x80
+            return SWITCH_ON_DISABLED if edge else None
+        command = value & 0x8F
+        if command & 0x02 == 0:  # disable voltage
+            return SWITCH_ON_DISABLED
+        if command & 0x87 == 0x06 and state != "Quick stop active":  # shutdown
+            return READY
+        if command == 0x07 and state in ("Ready to switch on", "Operation enabled"):
+            return SWITCHED_ON
+        if command == 0x0F and state == "Switched on":
+            return ENABLED
+        return None
+
+
+def wired(view, monkeypatch, statusword, drive=None):
     """The pane against a drive, with the worker thread taken out of it."""
-    drive = FakeDrive(statusword)
+    drive = drive or MovingDrive(statusword)
     monkeypatch.setattr(view, "_drive", lambda: drive)
     monkeypatch.setattr(view, "_quietly", lambda: drive)
     monkeypatch.setattr(view, "_background", lambda job, done: done(job(), None))
@@ -361,6 +404,47 @@ def test_a_command_is_planned_from_the_drive_rather_than_from_the_last_poll(app,
 
     assert [value for _index, value in drive.written] == [0x00, 0x80, 0x06, 0x07, 0x0F]
     assert all(index == cia402.CONTROLWORD.index for index, _value in drive.written)
+
+
+def test_each_step_waits_for_the_drive_to_get_where_it_leads(app, view, monkeypatch):
+    """A drive slow to move is not sent the next controlword while it is
+    still where the last one found it: from there it would be ignored, and
+    on EtherCAT it is then the one sent every cycle, so the drive never moves."""
+    drive = wired(view, monkeypatch, SWITCH_ON_DISABLED, MovingDrive(SWITCH_ON_DISABLED, lag=3))
+    view._command(lambda: cia402.steps_to_enable(view.statusword))
+
+    assert [value for _index, value in drive.written] == [0x06, 0x07, 0x0F]
+    assert drive.statusword == ENABLED
+
+
+def test_a_fault_reset_waits_for_a_drive_slow_to_leave_fault(app, view, monkeypatch):
+    """It is in Fault when asked, and until it answers: that is not a failure."""
+    drive = wired(view, monkeypatch, FAULT, MovingDrive(FAULT, lag=3))
+    view._command(lambda: cia402.steps_to_enable(view.statusword))
+
+    assert [value for _index, value in drive.written] == [0x00, 0x80, 0x06, 0x07, 0x0F]
+    assert drive.statusword == ENABLED
+
+
+def test_a_drive_that_faults_on_the_way_stops_the_walk_at_once():
+    """Not waited out: it will not get there from Fault."""
+    step = cia402.steps_to_enable(SWITCH_ON_DISABLED)[0]
+    with pytest.raises(cia402.StepError) as stopped:
+        cia402.wait_for(lambda: FAULT, step, timeout=60)
+    assert stopped.value.step is step
+
+
+def test_a_drive_that_does_not_move_stops_the_walk_and_says_where(app, view, monkeypatch, popups):
+    """No power stage, or STO open: the rest of the walk is not written."""
+    import sys
+
+    monkeypatch.setattr(sys.modules[type(view).__module__].cia402, "STEP_TIMEOUT_S", 0.05)
+    drive = catching(view, monkeypatch, FakeDrive(SWITCH_ON_DISABLED))
+    view.statusword = SWITCH_ON_DISABLED
+    view._run(cia402.steps_to_enable(SWITCH_ON_DISABLED))
+
+    assert [value for _index, value in drive.written] == [0x06]
+    assert len(popups) == 1
 
 
 def test_a_refused_command_says_why_instead_of_writing_anything(
